@@ -193,6 +193,7 @@ def cmd_remember(args):
             text_parts.append(a)
     if not issue or not text_parts:
         _usage("remember --issue <id> <text>")
+    _validate_id(issue)
     text = text_parts[0] if len(text_parts) == 1 else " ".join(text_parts)
 
     payload = notes_mod.decode_payload(text)
@@ -203,6 +204,13 @@ def cmd_remember(args):
     )
     with locked(PATH):
         data = _load(PATH)
+        if issue not in data["issues"]:
+            print(
+                f"tracker-file: REFUSED — issue {issue} not found. "
+                f"Notes must reference an existing issue.",
+                file=sys.stderr,
+            )
+            sys.exit(3)
         data["notes"].append(record)
         _save_atomic(PATH, data)
     print(notes_mod.format_record(record))

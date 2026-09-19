@@ -18,6 +18,10 @@ fixture_hooks
 commit_all "baseline"
 base=$(commit_count)
 
+run "$HARNESS/bin/tracker" set i-agent title="agent" description="agent"
+assert_rc 0 "file i-agent"
+run "$HARNESS/bin/tracker" set i-next title="next" description="next"
+assert_rc 0 "file i-next"
 run "$HARNESS/bin/dispatch" i-agent --files "src/main.c" --brief "hold main.c" --force
 assert_rc 0 "dispatch takes the file"
 

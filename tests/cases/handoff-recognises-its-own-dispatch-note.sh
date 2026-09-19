@@ -19,6 +19,8 @@ fixture_new
 fixture_init
 fixture_hooks
 
+run "$HARNESS/bin/tracker" set i-real title="real" description="real"
+assert_rc 0 "file the issue"
 run "$HARNESS/bin/dispatch" i-real --files "src/main.c" --brief "the brief" --force
 assert_rc 0 "dispatch records a DISPATCH note"
 

@@ -39,6 +39,8 @@ baked=$(sed -n 's/^export ENTROPY_MACHINES_HOME="\(.*\)"$/\1/p' "$REPO/.git/hook
 assert_same "$HARNESS" "$baked" "the shim bakes in the harness directory, absolute"
 
 # --- dispatch is satisfied now ---------------------------------------------
+run "$HARNESS/bin/tracker" set i-early title="early" description="early"
+assert_rc 0 "file the issue"
 run "$HARNESS/bin/dispatch" i-early --files "src/main.c" --brief "b" --force
 assert_rc 0 "with the hooks installed, dispatch proceeds"
 

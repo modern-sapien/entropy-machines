@@ -62,12 +62,10 @@ assert_out "nothing recorded" "and says it recorded nothing"
 run "$HARNESS/bin/tracker" notes --issue i-phantom
 assert_same "" "$OUT" "a --dry-run leaves no phantom claim behind"
 
-# --- dispatching an id that was never filed says so ------------------------
-# The brief is still recorded — losing the dispatch over a claim hiccup would
-# be worse than an unclaimed issue — but the claim cannot be made, and the
-# whole point of claiming in the same act is that a second session must not
-# read an issue with a live agent on it as free work. So it has to be loud.
+# --- dispatching an id that was never filed is now refused -----------------
+# tracker remember refuses notes against nonexistent issues (exit 3), so
+# dispatch cannot record the brief and must fail.
 run "$HARNESS/bin/dispatch" i-unfiled --files "src/main.c" --brief "never filed" --force
-assert_rc 0 "dispatching an unfiled id still records the brief"
-assert_out "WARNING" "but warns"
-assert_out "could not claim i-unfiled" "that the issue could not be claimed"
+assert_rc_nonzero "dispatching an unfiled id is refused because the brief cannot be recorded"
+assert_out "REFUSED" "the refusal says so"
+assert_out "not found" "and names the reason"

@@ -63,6 +63,8 @@ assumed: none
 next: none
 EOF
 
+run "$HARNESS/bin/tracker" set i-docopen title="docopen" description="docopen"
+assert_rc 0 "file i-docopen"
 run "$HARNESS/bin/dispatch" i-docopen \
     --files "$docs_dir/PRD-001-test.html" --brief "update the orientation doc" --force
 assert_rc 0 "dispatch records"
@@ -106,6 +108,8 @@ EOF
 # Clear the open-calls log to isolate this test.
 rm -f "$HOME/.open-calls"
 
+run "$HARNESS/bin/tracker" set i-nodoc title="nodoc" description="nodoc"
+assert_rc 0 "file i-nodoc"
 run "$HARNESS/bin/dispatch" i-nodoc \
     --files "$docs_dir/PRD-001-test.html src/main.c" --brief "code change, doc in scope but unchanged" --force
 assert_rc 0 "second dispatch records"
@@ -129,6 +133,8 @@ assert_not_out "opened http://" "no doc is opened when no doc was changed"
 # --- 3. control: no --from -> nothing opened even if scope has docs ----------
 rm -f "$HOME/.open-calls"
 
+run "$HARNESS/bin/tracker" set i-nofrom title="nofrom" description="nofrom"
+assert_rc 0 "file i-nofrom"
 run "$HARNESS/bin/dispatch" i-nofrom \
     --files "$docs_dir/PRD-001-test.html" --brief "direct handoff, no worktree" --force
 assert_rc 0 "third dispatch records"
