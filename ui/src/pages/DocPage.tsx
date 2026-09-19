@@ -549,33 +549,83 @@ export function DocPage() {
   }, [slug, refreshKey]);
 
   // ---- poll for version changes (live reload on API mutation) ----
+  // Uses recursive setTimeout for exponential backoff (4s → 8s → 16s → 30s cap)
+  // and pauses polling when the tab is hidden via the Visibility API.
   useEffect(() => {
     if (!slug) return;
-    const id = setInterval(() => {
-      fetch(`/api/docs/${encodeURIComponent(slug)}/version`)
+    const BASE_DELAY = 4000;
+    const MAX_DELAY = 30000;
+    const versionUrl = `/api/docs/${encodeURIComponent(slug)}/version`;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let delay = BASE_DELAY;
+
+    function poll() {
+      timer = null;
+      fetch(versionUrl)
         .then((res) => (res.ok ? res.json() : null))
         .then((body) => {
-          if (!body || typeof body.version !== "number") return;
+          if (!body || typeof body.version !== "number") {
+            schedule();
+            return;
+          }
           if (knownVersion.current < 0) {
             // First poll — just record the version
             knownVersion.current = body.version;
+            schedule();
             return;
           }
           if (body.version > knownVersion.current) {
+            // Version changed — reset backoff to base delay
+            delay = BASE_DELAY;
             if (dirty.size > 0) {
               // Don't auto-refresh while user has unsaved edits
               console.log("[live-reload] new version available but skipping — unsaved changes");
+              schedule();
               return;
             }
             knownVersion.current = body.version;
             setRefreshKey((k) => k + 1);
+            schedule();
+          } else {
+            // No change — exponential backoff
+            delay = Math.min(delay * 2, MAX_DELAY);
+            schedule();
           }
         })
         .catch(() => {
-          // Polling failure is non-fatal — silently retry next interval
+          // Polling failure is non-fatal — retry at current delay
+          schedule();
         });
-    }, 4000);
-    return () => clearInterval(id);
+    }
+
+    function schedule() {
+      if (active && !document.hidden) {
+        timer = setTimeout(poll, delay);
+      }
+    }
+
+    function handleVisibility() {
+      if (document.hidden) {
+        // Tab hidden — pause polling
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      } else {
+        // Tab visible — poll immediately to catch up
+        if (active && timer === null) poll();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    schedule();
+
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [slug, dirty]);
 
   // ---- scrollspy ----
