@@ -59,6 +59,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 import sys
 
 BUCKET_ORDER = ["ready", "inflight", "held", "gated", "blocked", "done"]
@@ -255,6 +256,66 @@ def finish(payload, docs_path, root, store_rel):
     return 0
 
 
+def _load_from_sqlite(db_path):
+    """Read the issues and issue_events tables from the SQLite database and
+    return them in the same {"issues": {...}, "notes": [...]} shape that the
+    old flat-file store used, so build_payload() works unchanged."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        issues = {}
+        for row in conn.execute("SELECT * FROM issues ORDER BY id"):
+            iid = row["id"]
+            issue = {}
+            issue["status"] = row["status"] or "notstarted"
+            issue["title"] = row["title"] or ""
+            if row["description"]:
+                issue["description"] = row["description"]
+            issue["effort"] = row["effort"] or ""
+            try:
+                issue["blockedBy"] = json.loads(row["blocked_by"]) if row["blocked_by"] else []
+            except (TypeError, ValueError):
+                issue["blockedBy"] = []
+            if row["held_why"]:
+                issue["heldWhy"] = row["held_why"]
+            if row["held_at"]:
+                issue["heldAt"] = row["held_at"]
+            if row["gate"]:
+                issue["gate"] = row["gate"]
+            if row["gated_at"]:
+                issue["gatedAt"] = row["gated_at"]
+            if row["claimed_by"]:
+                issue["claimedBy"] = row["claimed_by"]
+            if row["claimed_at"]:
+                issue["claimedAt"] = row["claimed_at"]
+            issues[iid] = issue
+
+        notes = []
+        for row in conn.execute("SELECT * FROM issue_events ORDER BY id"):
+            content = row["content"]
+            fields = {}
+            if content:
+                try:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        fields = parsed
+                    else:
+                        fields = {"text": content}
+                except (json.JSONDecodeError, TypeError):
+                    fields = {"text": content}
+            notes.append({
+                "ts": row["created_at"] or "",
+                "verb": row["type"] or "NOTE",
+                "issue": row["issue_id"] or "",
+                "actor": row["author"] or "unknown",
+                "fields": fields,
+            })
+
+        return {"issues": issues, "notes": notes}
+    finally:
+        conn.close()
+
+
 def main(argv):
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__.strip("\n"))
@@ -265,7 +326,6 @@ def main(argv):
 
     root = os.environ.get("ENTROPY_MACHINES_ROOT") or os.getcwd()
     backend = os.environ.get("ENTROPY_MACHINES_TRACKER_BACKEND") or "file"
-    store_rel = os.environ.get("ENTROPY_MACHINES_TRACKER_PATH") or ".entropy-machines/issues.json"
     docs_dir = os.environ.get("ENTROPY_MACHINES_DOCS_DIR") or "entropy-machines-docs"
     project = os.environ.get("ENTROPY_MACHINES_PROJECT_NAME") or os.path.basename(root)
 
@@ -285,23 +345,23 @@ def main(argv):
             "instead.",
         ])
 
-    store_path = store_rel if os.path.isabs(store_rel) else os.path.join(root, store_rel)
-    # A MISSING STORE IS AN EMPTY STORE, not an error — exactly what
-    # lib/tracker-file's _load() decides, and the same reason: the file is
-    # created by the first write, so a project that has just run bin/init has
-    # no store yet and is not broken. Refusing here would leave the link the
-    # shipped PRD carries to this page dead for every new project until
-    # somebody happened to file an issue, which is the bug this page was
-    # written to fix.
+    store_rel = os.path.join(".entropy-machines", "entropy-machines.db")
+    db_path = os.path.join(root, store_rel)
+
+    # A MISSING DB IS AN EMPTY STORE, not an error — exactly what the old
+    # flat-file _load() decided, and the same reason: the DB is created by
+    # bin/init, so a project that has just initialised but not yet filed an
+    # issue is not broken. Refusing here would leave the link the shipped
+    # PRD carries to this page dead for every new project until somebody
+    # happened to file an issue.
     store = {"issues": {}, "notes": []}
-    if os.path.isfile(store_path):
+    if os.path.isfile(db_path):
         try:
-            with open(store_path, encoding="utf-8") as f:
-                store = json.load(f)
-        except (OSError, ValueError) as err:
+            store = _load_from_sqlite(db_path)
+        except (OSError, sqlite3.Error) as err:
             refuse([
                 "tracker render: REFUSED — could not read the issue store at "
-                "%s:" % store_path,
+                "%s:" % db_path,
                 "  %s" % err,
             ])
 

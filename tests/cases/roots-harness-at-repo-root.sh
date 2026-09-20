@@ -18,7 +18,7 @@ assert_rc 0 "tracker set from the repo root"
 
 # .entropy-machines/ lands at the root, not next to whatever directory we happened to
 # be standing in.
-assert_file "$REPO/.entropy-machines/issues.json" "tracker state lands at the repo root"
+assert_file "$REPO/.entropy-machines/entropy-machines.db" "tracker state lands at the repo root"
 
 run_in "$REPO/src" "$HARNESS/bin/tracker" ready
 assert_rc 0 "tracker ready from a subdirectory of the project"

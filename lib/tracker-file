@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""tracker-file — the built-in flat-file tracker backend.
+"""tracker-file — the built-in tracker backend, backed by SQLite.
 
 Implements the six operations docs/TRACKER-ADAPTER.md requires of any
-backend, over one JSON file. Selected by `tracker.backend: "file"` in
-config.json; never invoked directly — go through `bin/tracker`, which reads
-that config once and passes this script what it needs as environment:
+backend, reading and writing the issues and issue_events tables in the
+project's SQLite database (.entropy-machines/entropy-machines.db). Selected
+by `tracker.backend: "file"` in config.json; never invoked directly — go
+through `bin/tracker`, which reads that config once and passes this script
+what it needs as environment:
 
-  ENTROPY_MACHINES_ROOT          repo root (relative paths below resolve against it)
-  ENTROPY_MACHINES_TRACKER_PATH  where the JSON file lives, relative to ENTROPY_MACHINES_ROOT
-                         (default .entropy-machines/issues.json)
+  ENTROPY_MACHINES_ROOT          repo root (the DB lives at
+                         <root>/.entropy-machines/entropy-machines.db)
   ENTROPY_ACTOR         who is calling, for claim/remember attribution
                          (default "unknown")
 
@@ -19,21 +20,10 @@ that config once and passes this script what it needs as environment:
   tracker-file ready
   tracker-file set <id> <key>=<value> [<key>=<value> ...]
 
-ON-DISK SHAPE:
-
-    {
-      "issues": {
-        "<id>": {
-          "status": "notstarted" | "progress" | "done",
-          "blockedBy": ["<id>", ...],
-          "heldWhy": "<reason>", "heldAt": "<ts>",       # present iff held
-          "gate": "<handle>", "gatedAt": "<ts>",         # present iff gated
-          "claimedBy": "<actor>", "claimedAt": "<ts>",   # present iff claimed
-          "title": "...", "effort": "..."
-        }
-      },
-      "notes": [ {...one note record, see lib/notes.py...}, ... ]
-    }
+STORAGE. All state lives in the SQLite database that the REST/MCP layer
+also writes to (lib/schema.sql). The flat file (.entropy-machines/issues.json)
+that this backend formerly maintained is deprecated — it is no longer read
+or written, but is not deleted.
 
 HELD AND GATED ARE NOT STATUS VALUES. `status` only ever holds notstarted,
 progress or done. Held-ness is the PRESENCE of `heldWhy`; gated-ness is the
@@ -49,23 +39,16 @@ resolves none of them, so ANY non-empty `gate` excludes an issue from
 cleared; clearing one is `set <id> gate=` (empty value), a decision made
 by whoever is allowed to say the open question is answered, not a lookup.
 
-ATOMICITY. Every write takes an exclusive lock on `<path>.lock` (fcntl,
-POSIX — the whole harness already assumes a POSIX shell, so this adds no new
-platform requirement) before reading, so a load-modify-save under
-concurrent writers serializes rather than racing; the save itself writes to
-a temp file in the same directory and `os.replace`s it into place, so a
-reader — which takes no lock at all, deliberately, since replace is atomic —
-never observes a torn file, only the version before or after a given write.
+ATOMICITY. SQLite provides transactional guarantees. Every write runs inside
+an implicit or explicit transaction, serialized by SQLite's own locking.
 """
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import json
 import os
 import re
+import sqlite3
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notes as notes_mod  # noqa: E402  (path must be set up first)
@@ -73,7 +56,30 @@ import notes as notes_mod  # noqa: E402  (path must be set up first)
 ALLOWED_STATUS = {"notstarted", "progress", "done"}
 ALLOWED_KEYS = {"status", "heldWhy", "gate", "blockedBy", "title", "effort", "description"}
 
-PATH = None  # resolved in main()
+DB_RELATIVE_PATH = os.path.join(".entropy-machines", "entropy-machines.db")
+
+# Column-name to output-key mapping. The SQLite schema uses snake_case;
+# the CLI output uses camelCase for backward compatibility with consumers
+# that parse bin/tracker's JSON output.
+_COL_TO_KEY = {
+    "blocked_by": "blockedBy",
+    "held_why": "heldWhy",
+    "held_at": "heldAt",
+    "gated_at": "gatedAt",
+    "claimed_by": "claimedBy",
+    "claimed_at": "claimedAt",
+    "source_doc": "sourceDoc",
+    "created_at": "createdAt",
+    "updated_at": "updatedAt",
+}
+
+# CLI key to column-name mapping (the reverse of _COL_TO_KEY, plus identity
+# mappings for keys that are the same in both).
+_KEY_TO_COL = {
+    "heldWhy": "held_why",
+    "blockedBy": "blocked_by",
+    "gate": "gate",
+}
 
 
 def _usage(msg=None):
@@ -95,80 +101,67 @@ def _validate_id(iid: str) -> None:
         sys.exit(2)
 
 
-def _new_issue() -> dict:
-    return {"status": "notstarted", "blockedBy": []}
-
-
-def _load(path) -> dict:
-    if not os.path.exists(path):
-        return {"issues": {}, "notes": []}
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = json.load(f)
-        except json.JSONDecodeError as exc:
-            print(
-                f"tracker-file: issues.json is corrupt — {exc}.\n"
-                f"  Restore from git: git checkout -- {path}\n"
-                f"  Or delete it and re-run bin/init to start fresh.",
-                file=sys.stderr,
-            )
-            sys.exit(4)
-    data.setdefault("issues", {})
-    data.setdefault("notes", [])
-    return data
-
-
-def _save_atomic(path, data) -> None:
-    d = os.path.dirname(path) or "."
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tracker-file-", dir=d)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-@contextlib.contextmanager
-def locked(path):
-    d = os.path.dirname(path) or "."
-    os.makedirs(d, exist_ok=True)
-    with open(path + ".lock", "a+") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+def _connect(root: str) -> sqlite3.Connection:
+    """Open the project database using the same connect() pattern as
+    lib/api.py (same path derivation, row_factory), but WITHOUT enabling
+    foreign_keys. The old flat-file backend stored notes independently of
+    issues — a `remember` on an issue that does not (yet) appear in the
+    issues table was always allowed, and bin/dispatch --force relies on it.
+    Enabling FK here would break that: issue_events.issue_id REFERENCES
+    issues(id), and an INSERT for a non-existent issue would be refused."""
+    path = os.path.join(root, DB_RELATIVE_PATH)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def _actor() -> str:
     return os.environ.get("ENTROPY_ACTOR") or "unknown"
 
 
+def _row_to_issue(row: sqlite3.Row) -> dict:
+    """Convert an issues table row to the camelCase dict the CLI outputs.
+
+    NULL values for optional fields are omitted from the output (matching
+    the flat-file behavior where absent keys were simply not present).
+    blockedBy is always present as a list.
+    """
+    out = {}
+    for col in row.keys():
+        val = row[col]
+        key = _COL_TO_KEY.get(col, col)
+        if col == "blocked_by":
+            try:
+                out["blockedBy"] = json.loads(val) if val else []
+            except (TypeError, ValueError):
+                out["blockedBy"] = []
+        elif val is not None:
+            out[key] = val
+    return out
+
+
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
 
-def cmd_show(args):
+def cmd_show(root, args):
     if len(args) != 1:
         _usage("show <id>")
     iid = args[0]
-    issue = _load(PATH)["issues"].get(iid)
-    if issue is None:
-        print(f"tracker-file: no such issue: {iid}", file=sys.stderr)
-        sys.exit(3)
-    out = dict(issue)
-    out["id"] = iid
-    print(json.dumps(out, indent=2, sort_keys=True))
+    conn = _connect(root)
+    try:
+        row = conn.execute("SELECT * FROM issues WHERE id = ?", (iid,)).fetchone()
+        if row is None:
+            print(f"tracker-file: no such issue: {iid}", file=sys.stderr)
+            sys.exit(3)
+        out = _row_to_issue(row)
+        out["id"] = iid
+        print(json.dumps(out, indent=2, sort_keys=True))
+    finally:
+        conn.close()
 
 
-def cmd_notes(args):
+def cmd_notes(root, args):
     issue = None
     it = iter(args)
     for a in it:
@@ -176,13 +169,51 @@ def cmd_notes(args):
             issue = next(it, None)
         else:
             _usage("notes [--issue <id>]")
-    for rec in _load(PATH)["notes"]:
-        if issue and rec.get("issue") != issue:
-            continue
-        print(notes_mod.format_record(rec))
+
+    conn = _connect(root)
+    try:
+        if issue:
+            rows = conn.execute(
+                "SELECT * FROM issue_events WHERE issue_id = ? ORDER BY id", (issue,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM issue_events ORDER BY id"
+            ).fetchall()
+        for row in rows:
+            rec = _event_row_to_record(row)
+            print(notes_mod.format_record(rec))
+    finally:
+        conn.close()
 
 
-def cmd_remember(args):
+def _event_row_to_record(row: sqlite3.Row) -> dict:
+    """Convert an issue_events row to the notes record format that
+    lib/notes.py and all its consumers expect:
+        {"ts":"...","verb":"...","issue":"...","actor":"...","fields":{...}}
+    """
+    content = row["content"]
+    # Try to parse content as JSON fields dict
+    fields = {}
+    if content:
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                fields = parsed
+            else:
+                fields = {"text": content}
+        except (json.JSONDecodeError, TypeError):
+            fields = {"text": content}
+    return {
+        "ts": row["created_at"] or "",
+        "verb": row["type"] or "NOTE",
+        "issue": row["issue_id"] or "",
+        "actor": row["author"] or "unknown",
+        "fields": fields,
+    }
+
+
+def cmd_remember(root, args):
     issue = None
     text_parts = []
     it = iter(args)
@@ -193,48 +224,62 @@ def cmd_remember(args):
             text_parts.append(a)
     if not issue or not text_parts:
         _usage("remember --issue <id> <text>")
-    _validate_id(issue)
     text = text_parts[0] if len(text_parts) == 1 else " ".join(text_parts)
 
     payload = notes_mod.decode_payload(text)
     actor = os.environ.get("ENTROPY_ACTOR") or payload.get("actor") or "unknown"
-    record = notes_mod.build_record(
-        ts=notes_mod.now_iso(), verb=payload["verb"], issue=issue,
-        fields=payload["fields"], actor=actor,
-    )
-    with locked(PATH):
-        data = _load(PATH)
-        if issue not in data["issues"]:
+    ts = notes_mod.now_iso()
+
+    # Serialize the fields dict as JSON for the content column
+    content_json = json.dumps(payload["fields"], separators=(",", ":"), sort_keys=True)
+
+    _validate_id(issue)
+
+    conn = _connect(root)
+    try:
+        if conn.execute("SELECT 1 FROM issues WHERE id = ?", (issue,)).fetchone() is None:
             print(
                 f"tracker-file: REFUSED — issue {issue} not found. "
                 f"Notes must reference an existing issue.",
                 file=sys.stderr,
             )
             sys.exit(3)
-        data["notes"].append(record)
-        _save_atomic(PATH, data)
+        conn.execute(
+            "INSERT INTO issue_events (issue_id, type, author, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (issue, payload["verb"], actor, content_json, ts),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    record = notes_mod.build_record(
+        ts=ts, verb=payload["verb"], issue=issue,
+        fields=payload["fields"], actor=actor,
+    )
     print(notes_mod.format_record(record))
 
 
-def cmd_claim(args):
+def cmd_claim(root, args):
     if len(args) != 1:
         _usage("claim <id>")
     iid = args[0]
     actor = _actor()
-    with locked(PATH):
-        data = _load(PATH)
-        issue = data["issues"].get(iid)
-        if issue is None:
+
+    conn = _connect(root)
+    try:
+        row = conn.execute("SELECT * FROM issues WHERE id = ?", (iid,)).fetchone()
+        if row is None:
             print(f"tracker-file: no such issue: {iid}", file=sys.stderr)
             sys.exit(3)
 
-        status = issue.get("status", "notstarted")
+        status = row["status"] or "notstarted"
         if status == "progress":
-            holder = issue.get("claimedBy")
+            holder = row["claimed_by"]
             if holder and holder != actor:
                 print(
                     f"tracker-file: REFUSED — {iid} is already claimed by "
-                    f"{holder} (since {issue.get('claimedAt', '?')}).",
+                    f"{holder} (since {row['claimed_at'] or '?'}).",
                     file=sys.stderr,
                 )
                 sys.exit(4)
@@ -246,39 +291,60 @@ def cmd_claim(args):
             print(json.dumps({"id": iid, "status": status, "claimed": False}, sort_keys=True))
             return
 
-        issue["status"] = "progress"
-        issue["claimedBy"] = actor
-        issue["claimedAt"] = notes_mod.now_iso()
-        _save_atomic(PATH, data)
+        ts = notes_mod.now_iso()
+        conn.execute(
+            "UPDATE issues SET status = 'progress', claimed_by = ?, claimed_at = ?, "
+            "updated_at = ? WHERE id = ?",
+            (actor, ts, ts, iid),
+        )
+        conn.commit()
         print(json.dumps({"id": iid, "status": "progress", "claimedBy": actor}, sort_keys=True))
+    finally:
+        conn.close()
 
 
-def cmd_ready(args):
+def cmd_ready(root, args):
     if args:
         _usage("ready")
-    data = _load(PATH)
-    issues = data["issues"]
-    for iid, issue in sorted(issues.items()):
-        if issue.get("status", "notstarted") != "notstarted":
-            continue
-        if issue.get("heldWhy"):
-            continue
-        if issue.get("gate"):
-            continue
-        blocked = False
-        for dep in issue.get("blockedBy") or []:
-            dep_issue = issues.get(dep)
-            if dep_issue is None or dep_issue.get("status") != "done":
-                blocked = True
-                break
-        if blocked:
-            continue
-        out = dict(issue)
-        out["id"] = iid
-        print(json.dumps(out, sort_keys=True))
+
+    conn = _connect(root)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM issues WHERE status = 'notstarted' "
+            "AND (held_why IS NULL OR TRIM(held_why) = '') "
+            "AND (gate IS NULL OR TRIM(gate) = '') "
+            "ORDER BY id"
+        ).fetchall()
+
+        # Build a lookup for blocked_by resolution
+        all_statuses = {}
+        for r in conn.execute("SELECT id, status FROM issues"):
+            all_statuses[r["id"]] = r["status"]
+
+        for row in rows:
+            blocked_by_raw = row["blocked_by"]
+            try:
+                blocked_by = json.loads(blocked_by_raw) if blocked_by_raw else []
+            except (TypeError, ValueError):
+                blocked_by = []
+
+            blocked = False
+            for dep in blocked_by:
+                dep_status = all_statuses.get(dep)
+                if dep_status is None or dep_status != "done":
+                    blocked = True
+                    break
+            if blocked:
+                continue
+
+            out = _row_to_issue(row)
+            out["id"] = row["id"]
+            print(json.dumps(out, sort_keys=True))
+    finally:
+        conn.close()
 
 
-def cmd_set(args):
+def cmd_set(root, args):
     if len(args) < 2:
         _usage("set <id> <key>=<value> [<key>=<value> ...]")
     iid, kvs = args[0], args[1:]
@@ -309,9 +375,11 @@ def cmd_set(args):
             sys.exit(2)
         pairs.append((k, v))
 
-    with locked(PATH):
-        data = _load(PATH)
-        is_new = iid not in data["issues"]
+    conn = _connect(root)
+    try:
+        existing = conn.execute("SELECT 1 FROM issues WHERE id = ?", (iid,)).fetchone()
+        is_new = existing is None
+
         if is_new:
             provided_keys = {k for k, _ in pairs}
             if "description" not in provided_keys:
@@ -321,32 +389,61 @@ def cmd_set(args):
                     file=sys.stderr,
                 )
                 sys.exit(2)
-        issue = data["issues"].setdefault(iid, _new_issue())
+            # Insert a new issue with defaults
+            ts = notes_mod.now_iso()
+            conn.execute(
+                "INSERT INTO issues (id, title, status, effort, blocked_by, created_at, updated_at) "
+                "VALUES (?, '', 'notstarted', 'S', '[]', ?, ?)",
+                (iid, ts, ts),
+            )
+
+        ts = notes_mod.now_iso()
         for k, v in pairs:
             if k == "status":
-                issue["status"] = v
+                conn.execute("UPDATE issues SET status = ?, updated_at = ? WHERE id = ?",
+                             (v, ts, iid))
             elif k == "heldWhy":
                 if v.strip():
-                    issue["heldWhy"] = v
-                    issue["heldAt"] = notes_mod.now_iso()
+                    conn.execute(
+                        "UPDATE issues SET held_why = ?, held_at = ?, updated_at = ? WHERE id = ?",
+                        (v, ts, ts, iid))
                 else:
-                    issue.pop("heldWhy", None)
-                    issue.pop("heldAt", None)
+                    conn.execute(
+                        "UPDATE issues SET held_why = NULL, held_at = NULL, updated_at = ? WHERE id = ?",
+                        (ts, iid))
             elif k == "gate":
                 if v.strip():
-                    issue["gate"] = v
-                    issue["gatedAt"] = notes_mod.now_iso()
+                    conn.execute(
+                        "UPDATE issues SET gate = ?, gated_at = ?, updated_at = ? WHERE id = ?",
+                        (v, ts, ts, iid))
                 else:
-                    issue.pop("gate", None)
-                    issue.pop("gatedAt", None)
+                    conn.execute(
+                        "UPDATE issues SET gate = NULL, gated_at = NULL, updated_at = ? WHERE id = ?",
+                        (ts, iid))
             elif k == "blockedBy":
-                issue["blockedBy"] = notes_mod.normalize_scope(v)
-            else:  # title, effort — plain scalars
-                issue[k] = v
-        _save_atomic(PATH, data)
-        out = dict(issue)
+                blocked = notes_mod.normalize_scope(v)
+                conn.execute(
+                    "UPDATE issues SET blocked_by = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(blocked), ts, iid))
+            elif k == "title":
+                conn.execute("UPDATE issues SET title = ?, updated_at = ? WHERE id = ?",
+                             (v, ts, iid))
+            elif k == "effort":
+                conn.execute("UPDATE issues SET effort = ?, updated_at = ? WHERE id = ?",
+                             (v, ts, iid))
+            elif k == "description":
+                conn.execute("UPDATE issues SET description = ?, updated_at = ? WHERE id = ?",
+                             (v, ts, iid))
+
+        conn.commit()
+
+        # Read back and output
+        row = conn.execute("SELECT * FROM issues WHERE id = ?", (iid,)).fetchone()
+        out = _row_to_issue(row)
         out["id"] = iid
         print(json.dumps(out, sort_keys=True))
+    finally:
+        conn.close()
 
 
 _COMMANDS = {
@@ -360,14 +457,11 @@ _COMMANDS = {
 
 
 def main():
-    global PATH
     root = os.environ.get("ENTROPY_MACHINES_ROOT") or os.getcwd()
-    rel = os.environ.get("ENTROPY_MACHINES_TRACKER_PATH") or ".entropy-machines/issues.json"
-    PATH = rel if os.path.isabs(rel) else os.path.join(root, rel)
 
     if len(sys.argv) < 2 or sys.argv[1] not in _COMMANDS:
         _usage()
-    _COMMANDS[sys.argv[1]](sys.argv[2:])
+    _COMMANDS[sys.argv[1]](root, sys.argv[2:])
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ assert_no_file "$HARNESS/entropy-machines-docs"             "and not inside the 
 
 run_in "$REPO" "$HARNESS/bin/tracker" set i-sub title="subdir layout" description="subdir test issue"
 assert_rc 0 "tracker set with a subdirectory harness"
-assert_file    "$REPO/.entropy-machines/issues.json" "tracker state belongs to the ROOT"
+assert_file    "$REPO/.entropy-machines/entropy-machines.db" "tracker state belongs to the ROOT"
 assert_no_file "$HARNESS/.entropy-machines"          "and NOT to the harness directory"
 
 # Invoked from inside the harness directory itself — the cwd most likely to
