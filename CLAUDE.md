@@ -1,7 +1,7 @@
 # entropy-machines
 
 This repo **is** the harness. Vendored at repo root (no subdirectory prefix).
-Docs dir: `entropy-machines-docs/`. Tracker: file-backed at `.entropy-machines/issues.json`.
+Docs dir: `entropy-machines-docs/`. Tracker: SQLite at `.entropy-machines/entropy-machines.db`.
 
 **MANDATED READING — read `doctrine/` (ROLES.md, WORKFLOW.md) and
 `docs/AGENT-QUICKSTART.md` before doing anything.** The doctrine defines the
@@ -14,7 +14,7 @@ You are the orchestrator in this directory. Follow the cycle.
 
 ### Issue management — MCP only
 
-- File issues via MCP `create_issue`. Never write `.entropy-machines/issues.json` directly — the pre-commit hook blocks it.
+- File issues via MCP `create_issue`. Never write `.entropy-machines/entropy-machines.db` directly.
 - Update issues via MCP `update_issue`.
 - Check ready work with `get_ready_issues`.
 - `planning/i-*.md` files without a matching tracker issue trigger a pre-commit warning.
