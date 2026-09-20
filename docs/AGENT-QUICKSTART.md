@@ -69,8 +69,8 @@ the same handlers as the REST API — same validation, same database.
 
 | Tool | What it does |
 |---|---|
-| `dispatch_issue` | Run the full dispatch pipeline (preflight, worktree, worker, verify). |
-| `handoff_issue` | Record that work on an issue is complete. |
+| `dispatch_issue` | **Legacy.** Run the full dispatch pipeline via `claude -p` (preflight, worktree, worker, verify). In Claude Code, use `bin/dispatch` + Agent tool instead — it provides worktree isolation natively and notifies on completion without polling. |
+| `handoff_issue` | Record that work on an issue is complete (fold the result after verification). |
 
 ### Shell commands (pipeline operations)
 

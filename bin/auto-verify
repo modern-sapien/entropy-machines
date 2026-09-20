@@ -1,6 +1,12 @@
 #!/bin/sh
 # bin/auto-verify — zero-cost poller that emits a verifier Agent call.
 #
+# DEPRECATED: In Claude Code, the Agent tool notifies the orchestrator when the
+# worker completes — no polling needed. The orchestrator launches the verifier
+# directly from the template bin/dispatch wrote. This script remains for
+# non-Claude-Code runners (bin/dispatch-run, MCP dispatch_issue) that use
+# `claude -p` and have no Agent tool notification channel.
+#
 #   bin/auto-verify <issue-id>
 #
 # Polls for HANDOFF.md in the worker's worktree (matched by .dispatch-issue
