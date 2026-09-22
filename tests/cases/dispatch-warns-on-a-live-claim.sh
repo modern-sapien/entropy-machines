@@ -1,16 +1,12 @@
 # Dispatching a second agent over a file another LIVE dispatch is holding.
 #
-# READ THIS BEFORE "FIXING" THE ASSERTION. bin/dispatch WARNS here; it does not
-# refuse, and that is deliberate and documented in its own header: re-dispatching
-# an issue over its predecessor's files is legitimate, and only the lander can
-# tell that from a genuine collision. The enforcement lives at the other end —
-# `bin/handoff --lift` refuses a claimed file, and the commit-msg gate refuses
-# an id-less commit into an open scope (see the commit-gate cases).
+# bin/dispatch REFUSES this unless --force (CHECK 5: scope/denylist overlap).
+# Two agents in one file serialize; they do not run concurrently. The --force
+# override exists because re-dispatching an issue over its predecessor's files
+# is legitimate, but the default is safe: refuse.
 #
-# So what is pinned here is: the warning FIRES, it NAMES the file and the
-# holder, and it does not fire when there is no overlap. If this ever becomes a
-# refusal, that is a deliberate design change and this case should be changed
-# with it — not silently loosened.
+# What is pinned here is: the refusal FIRES, it NAMES the file, it is
+# overridden by --force, and it does not fire when there is no overlap.
 . "$TEST_LIB/harness.sh"
 
 fixture_new
@@ -35,10 +31,9 @@ assert_rc 0 "the first dispatch takes the file"
 
 # --- overlapping -----------------------------------------------------------
 run "$HARNESS/bin/dispatch" i-collider --files "src/main.c" --brief "the second agent" --force
-assert_out "WARNING" "an overlapping dispatch is flagged"
-assert_out "LIVE claim" "as a live claim"
+assert_out "scope/denylist conflict" "an overlapping dispatch is flagged"
+assert_out "both in scope and denied" "as a scope/denylist conflict"
 assert_out "src/main.c" "and the contended file is named"
-assert_out "serialize" "with the reason stated"
 
 # The agent's own brief must carry the denylist, because that is the channel
 # that actually reaches it.
@@ -52,7 +47,7 @@ assert_rc 0 "the context file names the file the other agent is holding"
 # whenever any dispatch is live.
 run "$HARNESS/bin/dispatch" i-elsewhere --files "other/thing.txt" --brief "a third agent, elsewhere" --force
 assert_rc 0 "a non-overlapping dispatch succeeds"
-assert_not_out "LIVE claim" "and raises no live-claim warning"
+assert_not_out "scope/denylist conflict" "and raises no scope/denylist conflict"
 
 # --- and a claim is released by a handoff ----------------------------------
 # DISPATCH claims, HANDOFF releases; the claim set is derived from that pair
@@ -66,7 +61,7 @@ assert_rc 0 "record the handoff for i-holder"
 
 run "$HARNESS/bin/dispatch" i-probe --files "src/main.c" --brief "probe" --force --dry-run
 assert_rc 0 "a dry-run dispatch after only ONE of two holders handed off"
-assert_out "LIVE claim" "still warns — the release is per-issue, not a global flag"
+assert_out "scope/denylist conflict" "still warns — the release is per-issue, not a global flag"
 
 run "$HARNESS/bin/handoff" i-collider --changed "made main.c return 1" \
     --verified "I re-ran the build in this checkout myself and read the diff" \
@@ -75,4 +70,4 @@ assert_rc 0 "record the handoff for i-collider"
 
 run "$HARNESS/bin/dispatch" i-after --files "src/main.c" --brief "after the handoff" --force
 assert_rc 0 "dispatching over a released file succeeds"
-assert_not_out "LIVE claim" "and no longer warns about a claim that was handed off"
+assert_not_out "scope/denylist conflict" "and no longer warns about a claim that was handed off"

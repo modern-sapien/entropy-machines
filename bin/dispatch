@@ -28,7 +28,17 @@
 #      5 commits on any branch, that file is hot — another change may still
 #      be landing, or the agent's base commit may already contain the fix.
 #      The commits are printed and the dispatch requires --force to proceed.
-#   5. UNRECORDED BRIEFS. The brief + file scope are appended to the tracker
+#   5. SCOPE-DENYLIST OVERLAP. If any file in --files also appears on the
+#      computed denylist (live claims by other agents), the dispatch is
+#      refused — two agents in one file serialize, they do not run
+#      concurrently. Requires --force to override.
+#   6. EXTERNAL-REFERENCE BRIEF. If the brief contains patterns that
+#      reference external content ("see .dispatch-context/", "for full
+#      spec", "see file", worktree paths) instead of inlining the spec,
+#      the dispatch is refused — measured compliance drops from ~96% to
+#      ~38% when the spec is only referenced, not pasted. Requires
+#      --force to override.
+#   7. UNRECORDED BRIEFS. The brief + file scope are appended to the tracker
 #      notes log in the same act, so any session can see what was handed out
 #      and scopes can be checked for overlap before agents collide in a file.
 #
@@ -280,11 +290,9 @@ if [ "$deny_ok" -eq 0 ]; then deny_field="(unavailable)"
 elif [ -z "$deny" ]; then deny_field="(none)"
 else deny_field="$deny"; fi
 
-# --files overlapping a live claim is dispatch rule 3 — two issues in one
-# file serialize, they do not run concurrently. Printed, not refused:
-# re-dispatching an issue over its own predecessor's files is legitimate,
-# and the lander is the one who can tell that from a genuine collision. The
-# lift-side refusal is the mechanism; this is the early warning.
+# CHECK 5 — scope/denylist overlap. If any file in --files also appears on
+# the computed denylist, two agents would touch the same file concurrently.
+# Refused unless --force.
 overlap=$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -300,11 +308,45 @@ for d in deny:
 print(" ".join(out))
 ' "$LIBDIR" "$files" "$deny")
 if [ -n "$overlap" ]; then
-  echo "dispatch: WARNING — your --files overlaps a LIVE claim by another issue:" >&2
+  echo "dispatch: scope/denylist conflict — these files are both in scope and denied:" >&2
   for o in $overlap; do echo "    $o" >&2; done
-  echo "  Two issues touching one file serialize; they do not run concurrently." >&2
-  echo "  Land or hand off the other agent first, or narrow this one." >&2
-  echo "  bin/handoff --lift will refuse these files when this agent returns." >&2
+  if [ "$force" != "1" ]; then
+    echo "  Rerun with --force to proceed." >&2
+    exit 1
+  fi
+fi
+
+# CHECK 6 — external-reference brief detection. If the brief references
+# external content instead of inlining requirements, the agent may not see
+# the spec (measured compliance: pasted ~96%, referenced ~38%). Refused
+# unless --force.
+ext_ref_match=""
+for _pat in \
+  "see .dispatch-context/" \
+  "See .dispatch-context/" \
+  "read .dispatch-context" \
+  "for full spec"; do
+  case "$brief" in
+    *"$_pat"*) ext_ref_match="$_pat"; break ;;
+  esac
+done
+if [ -z "$ext_ref_match" ]; then
+  if printf '%s' "$brief" | grep -qi 'see file'; then
+    ext_ref_match=$(printf '%s' "$brief" | grep -oi 'see file' | head -1)
+  fi
+fi
+if [ -z "$ext_ref_match" ]; then
+  if printf '%s' "$brief" | grep -qE '/Users/[^/]+/.*/worktrees/|/\.claude/worktrees/'; then
+    ext_ref_match=$(printf '%s' "$brief" | grep -oE '/Users/[^ ]*/worktrees/[^ ]*|[^ ]*/\.claude/worktrees/[^ ]*' | head -1)
+  fi
+fi
+if [ -n "$ext_ref_match" ]; then
+  echo "dispatch: brief references external content instead of inlining requirements:" >&2
+  echo "    $ext_ref_match" >&2
+  if [ "$force" != "1" ]; then
+    echo "  Inline the spec in --brief, or rerun with --force to proceed." >&2
+    exit 1
+  fi
 fi
 
 # THE INTERROGATION FIELD. A note carrying it is an agent that was actually
