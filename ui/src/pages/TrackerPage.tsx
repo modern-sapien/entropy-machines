@@ -21,6 +21,7 @@ interface Issue {
   held_at?: string | null;
   gate?: string | null;
   gated_at?: string | null;
+  due_date?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -211,6 +212,7 @@ function buildHaystack(issue: DerivedIssue): string {
     issue.held_why || "",
     issue.gate || "",
     issue.claimed_by || "",
+    issue.due_date || "",
     ...(issue.blocked_by || []),
   ]
     .join(" ")
@@ -657,6 +659,9 @@ function IssueRow({
       {issue.blocks.length > 0 && (
         <span className="tracker-tag">blocks {issue.blocks.length}</span>
       )}
+      {issue.due_date && (
+        <span className="tracker-tag">{issue.due_date}</span>
+      )}
       <span className="tracker-tag tracker-tag-eff">
         {issue.effort || "·"}
       </span>
@@ -744,6 +749,9 @@ function BoardView({
                 </div>
                 <div className="tracker-card-meta">
                   <span>{issue.id}</span>
+                  {issue.due_date && (
+                    <span className="tracker-tag">{issue.due_date}</span>
+                  )}
                   <span className="tracker-card-eff">
                     {issue.effort || ""}
                   </span>
@@ -789,6 +797,7 @@ function DetailPanel({
       <div className="tracker-detail-sub">
         {issue.id} &middot; status {issue.status} &middot; effort{" "}
         {issue.effort || "—"}
+        {issue.due_date && <>&nbsp;&middot; due {issue.due_date}</>}
         {issue.claimed_by && (
           <>
             {" "}

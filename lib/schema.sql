@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS issues (
   held_at     TEXT,               -- ISO timestamp when held
   gate        TEXT,               -- what this issue is gating on
   gated_at    TEXT,               -- ISO timestamp when gated
+  due_date    TEXT,               -- ISO date: "2027-03-15" (date only, no time)
   claimed_by  TEXT,
   claimed_at  TEXT,
   created_at  TEXT,

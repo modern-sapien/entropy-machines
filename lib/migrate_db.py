@@ -392,6 +392,9 @@ def upgrade_schema(conn):
     if "gated_at" not in existing_issues:
         conn.execute("ALTER TABLE issues ADD COLUMN gated_at TEXT")
 
+    if "due_date" not in existing_issues:
+        conn.execute("ALTER TABLE issues ADD COLUMN due_date TEXT")
+
     existing_pages = {row[1] for row in conn.execute("PRAGMA table_info(pages)")}
     if "content_format" not in existing_pages:
         conn.execute("ALTER TABLE pages ADD COLUMN content_format TEXT NOT NULL DEFAULT 'html'")
@@ -562,8 +565,8 @@ def migrate(root, docs_dir, tracker_path, out_path, schema_path, force):
                 )
         conn.execute(
             "INSERT INTO issues (id, title, description, status, effort, source_doc, blocked_by, "
-            "held_why, held_at, gate, gated_at, claimed_by, claimed_at, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "held_why, held_at, gate, gated_at, due_date, claimed_by, claimed_at, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 iid,
                 issue.get("title", ""),
@@ -576,6 +579,7 @@ def migrate(root, docs_dir, tracker_path, out_path, schema_path, force):
                 issue.get("heldAt"),
                 issue.get("gate"),
                 issue.get("gatedAt"),
+                issue.get("dueDate"),
                 issue.get("claimedBy"),
                 issue.get("claimedAt"),
                 None,
