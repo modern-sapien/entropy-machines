@@ -28,6 +28,8 @@ commit_all "add a file outside every scope"
 assert_rc 0 "baseline commit lands before any dispatch exists"
 base=$(commit_count)
 
+run "$HARNESS/bin/tracker" set i-holder title="holder" description="holder"
+assert_rc 0 "file i-holder"
 run "$HARNESS/bin/dispatch" i-holder --files "src/main.c" --brief "an agent is holding main.c" --force
 assert_rc 0 "dispatch takes the file"
 
@@ -73,6 +75,8 @@ assert_no_traceback "without a traceback"
 assert_same "$((base + 2))" "$(commit_count)" "and it really landed"
 
 # --- 4. the escape hatch ---------------------------------------------------
+run "$HARNESS/bin/tracker" set i-holder2 title="holder2" description="holder2"
+assert_rc 0 "file i-holder2"
 run "$HARNESS/bin/dispatch" i-holder2 --files "src/main.c" --brief "hold main.c again" --force
 assert_rc 0 "a second agent takes the file"
 

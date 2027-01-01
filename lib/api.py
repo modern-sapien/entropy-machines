@@ -472,8 +472,8 @@ def create_issue(conn, args, query, body):
     ts = now()
     conn.execute(
         "INSERT INTO issues (id, title, description, status, effort, source_doc, blocked_by, "
-        "held_why, held_at, gate, gated_at, claimed_by, claimed_at, "
-        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "held_why, held_at, gate, gated_at, due_date, claimed_by, claimed_at, "
+        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             issue_id,
             body["title"],
@@ -486,6 +486,7 @@ def create_issue(conn, args, query, body):
             body.get("held_at"),
             body.get("gate"),
             body.get("gated_at"),
+            body.get("due_date"),
             body.get("claimed_by"),
             body.get("claimed_at"),
             ts,
@@ -503,7 +504,7 @@ def update_issue(conn, args, query, body):
     get_issue(conn, (issue_id,), query, body)  # 404s if missing
     fields, values = [], []
     for key in ("title", "description", "status", "effort", "source_doc",
-                "held_why", "held_at", "gate", "gated_at", "claimed_by", "claimed_at"):
+                "held_why", "held_at", "gate", "gated_at", "due_date", "claimed_by", "claimed_at"):
         if key in body:
             fields.append(key)
             values.append(body[key])
@@ -515,7 +516,7 @@ def update_issue(conn, args, query, body):
         values.append(json.dumps(blocked_by))
     if not fields:
         raise ApiError(400, "no recognized fields in body — one of title, description, status, effort, "
-                             "source_doc, blocked_by, held_why, held_at, gate, gated_at, "
+                             "source_doc, blocked_by, held_why, held_at, gate, gated_at, due_date, "
                              "claimed_by, claimed_at")
     fields.append("updated_at")
     values.append(now())

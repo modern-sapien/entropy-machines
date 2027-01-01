@@ -14,6 +14,8 @@ fixture_new
 fixture_init
 fixture_hooks
 
+run "$HARNESS/bin/tracker" set i-lander title="lander" description="lander"
+assert_rc 0 "file the issue"
 run "$HARNESS/bin/dispatch" i-lander --files "src/main.c" --brief "do the thing" --force
 assert_rc 0 "dispatch the agent"
 

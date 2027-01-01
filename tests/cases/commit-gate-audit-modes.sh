@@ -27,6 +27,8 @@ printf 'not in any scope\n' > "$REPO/unrelated/notes.md"
 commit_all "a file outside every scope"
 assert_rc 0 "baseline commit lands"
 
+run "$HARNESS/bin/tracker" set i-audit title="audit" description="audit"
+assert_rc 0 "file the issue"
 run "$HARNESS/bin/dispatch" i-audit --files "src/main.c" --brief "holding main.c" --force
 assert_rc 0 "dispatch takes the file"
 

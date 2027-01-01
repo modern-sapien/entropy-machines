@@ -1,6 +1,12 @@
 #!/bin/sh
 # One-shot attended dispatch: pre-flight → worker → verify → report.
 #
+# LEGACY: In Claude Code, the preferred flow is bin/dispatch → Agent tool
+# (worker, isolation: worktree) → Agent tool (verifier) → bin/handoff. That
+# flow uses Agent tool notifications instead of polling and does not need
+# `claude -p`. This script and the MCP dispatch_issue tool that calls it
+# remain for non-Claude-Code runners that lack the Agent tool.
+#
 #   bin/dispatch-run <issue-id> --brief "one-line task" --files "path1 path2"
 #                    [--anyway] [--force] [--timeout <seconds>]
 #
@@ -81,19 +87,15 @@ fi
 
 echo "dispatch-run($id): pre-flight passed."
 
-# Parse the agent call JSON from bin/dispatch's structured output.
-worker_json=$(sed -n '/^--- AGENT CALL ---$/,/^--- END AGENT CALL ---$/p' "$dispatch_out" | grep -v '^---')
-if [ -z "$worker_json" ]; then
-  echo "dispatch-run($id): ERROR — could not parse agent call from bin/dispatch output" >&2
+# Read the worker prompt from the file bin/dispatch wrote. The prompt file
+# is at a known path in the dispatch-context directory — no need to parse
+# structured output from bin/dispatch's terminal stream.
+prompt_file="$ENTROPY_MACHINES_ROOT/.dispatch-context/.prompt-$id.md"
+if [ ! -f "$prompt_file" ]; then
+  echo "dispatch-run($id): ERROR — worker prompt file not found at $prompt_file" >&2
   exit 1
 fi
-
-# Extract the worker prompt from the JSON.
-worker_prompt=$(printf '%s' "$worker_json" | python3 -c '
-import json, sys
-call = json.loads(sys.stdin.read())
-print(call["prompt"])
-')
+worker_prompt=$(cat "$prompt_file")
 
 # ---------------------------------------------------------------------------
 # STEP 1.5 — Create an isolated worktree for the worker

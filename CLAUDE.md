@@ -1,7 +1,7 @@
 # entropy-machines
 
 This repo **is** the harness. Vendored at repo root (no subdirectory prefix).
-Docs dir: `entropy-machines-docs/`. Tracker: file-backed at `.entropy-machines/issues.json`.
+Docs dir: `entropy-machines-docs/`. Tracker: SQLite at `.entropy-machines/entropy-machines.db`.
 
 **MANDATED READING — read `doctrine/` (ROLES.md, WORKFLOW.md) and
 `docs/AGENT-QUICKSTART.md` before doing anything.** The doctrine defines the
@@ -14,16 +14,24 @@ You are the orchestrator in this directory. Follow the cycle.
 
 ### Issue management — MCP only
 
-- File issues via MCP `create_issue`. Never write `.entropy-machines/issues.json` directly — the pre-commit hook blocks it.
+- File issues via MCP `create_issue`. Never write `.entropy-machines/entropy-machines.db` directly.
 - Update issues via MCP `update_issue`.
 - Check ready work with `get_ready_issues`.
 - `planning/i-*.md` files without a matching tracker issue trigger a pre-commit warning.
 
-### Dispatch — use the pipeline
+### Dispatch — Agent tool flow
 
-- Dispatch implementation work via MCP `dispatch_issue`. It runs the full pipeline: preflight → worktree → worker → auto-verify → verifier.
-- **Do not** use Claude Code's `Agent` tool to implement issue work. The dispatch pipeline enforces isolation, verification, and handoff gates that `Agent` bypasses.
-- After `dispatch_issue` returns, fold the result with `handoff_issue`.
+- Run `bin/dispatch <id> --files "..." --brief "..."` for pre-flight checks and
+  brief recording.
+- Launch the **worker** with the Agent tool using the parameters bin/dispatch
+  prints (`isolation: "worktree"` for an isolated checkout).
+- When the worker agent completes (Agent tool notification), launch the
+  **verifier** agent using the template bin/dispatch printed, substituting
+  the worker's worktree path from the notification.
+- After the verifier completes, review and commit with `bin/handoff`.
+- MCP `dispatch_issue` and `bin/dispatch-run` are **legacy** — they run the
+  full pipeline via `claude -p` for non-Claude-Code runners. In Claude Code,
+  use `bin/dispatch` + Agent tool instead.
 
 ### What you do directly (no dispatch)
 

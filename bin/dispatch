@@ -3,13 +3,12 @@
 #
 #   bin/dispatch i-foo --files "src/x.ts tests/x.test.ts" --brief "one-line task"
 #
-# Exit 0 means SAFE TO DISPATCH; anything else names the hazard. It emits
-# TWO structured JSON blocks (--- AGENT CALL --- / --- END AGENT CALL ---)
-# with the exact Agent tool parameters — the WORKER (implements in a
-# worktree) and the VERIFIER (polls for HANDOFF.md, then runs the full
-# handoff pipeline and commits). The orchestrator pastes both blocks in one
-# message and walks away — nothing to remember, no manual landing. It refuses
-# the mistakes that have each burned a real run:
+# Exit 0 means SAFE TO DISPATCH; anything else names the hazard. It prints
+# Agent tool parameters for the WORKER (implements in an isolated worktree)
+# and a verifier prompt template. The orchestrator calls the Agent tool
+# directly — the worker runs, the Agent tool notifies on completion, and the
+# orchestrator launches a verifier from the template. It refuses the mistakes
+# that have each burned a real run:
 #
 #   1. NON-ROOT CWD. A worktree is created in whatever repo the dispatching
 #      session's cwd belongs to. A session parked one directory off from the
@@ -29,7 +28,17 @@
 #      5 commits on any branch, that file is hot — another change may still
 #      be landing, or the agent's base commit may already contain the fix.
 #      The commits are printed and the dispatch requires --force to proceed.
-#   5. UNRECORDED BRIEFS. The brief + file scope are appended to the tracker
+#   5. SCOPE-DENYLIST OVERLAP. If any file in --files also appears on the
+#      computed denylist (live claims by other agents), the dispatch is
+#      refused — two agents in one file serialize, they do not run
+#      concurrently. Requires --force to override.
+#   6. EXTERNAL-REFERENCE BRIEF. If the brief contains patterns that
+#      reference external content ("see .dispatch-context/", "for full
+#      spec", "see file", worktree paths) instead of inlining the spec,
+#      the dispatch is refused — measured compliance drops from ~96% to
+#      ~38% when the spec is only referenced, not pasted. Requires
+#      --force to override.
+#   7. UNRECORDED BRIEFS. The brief + file scope are appended to the tracker
 #      notes log in the same act, so any session can see what was handed out
 #      and scopes can be checked for overlap before agents collide in a file.
 #
@@ -281,11 +290,9 @@ if [ "$deny_ok" -eq 0 ]; then deny_field="(unavailable)"
 elif [ -z "$deny" ]; then deny_field="(none)"
 else deny_field="$deny"; fi
 
-# --files overlapping a live claim is dispatch rule 3 — two issues in one
-# file serialize, they do not run concurrently. Printed, not refused:
-# re-dispatching an issue over its own predecessor's files is legitimate,
-# and the lander is the one who can tell that from a genuine collision. The
-# lift-side refusal is the mechanism; this is the early warning.
+# CHECK 5 — scope/denylist overlap. If any file in --files also appears on
+# the computed denylist, two agents would touch the same file concurrently.
+# Refused unless --force.
 overlap=$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -301,11 +308,45 @@ for d in deny:
 print(" ".join(out))
 ' "$LIBDIR" "$files" "$deny")
 if [ -n "$overlap" ]; then
-  echo "dispatch: WARNING — your --files overlaps a LIVE claim by another issue:" >&2
+  echo "dispatch: scope/denylist conflict — these files are both in scope and denied:" >&2
   for o in $overlap; do echo "    $o" >&2; done
-  echo "  Two issues touching one file serialize; they do not run concurrently." >&2
-  echo "  Land or hand off the other agent first, or narrow this one." >&2
-  echo "  bin/handoff --lift will refuse these files when this agent returns." >&2
+  if [ "$force" != "1" ]; then
+    echo "  Rerun with --force to proceed." >&2
+    exit 1
+  fi
+fi
+
+# CHECK 6 — external-reference brief detection. If the brief references
+# external content instead of inlining requirements, the agent may not see
+# the spec (measured compliance: pasted ~96%, referenced ~38%). Refused
+# unless --force.
+ext_ref_match=""
+for _pat in \
+  "see .dispatch-context/" \
+  "See .dispatch-context/" \
+  "read .dispatch-context" \
+  "for full spec"; do
+  case "$brief" in
+    *"$_pat"*) ext_ref_match="$_pat"; break ;;
+  esac
+done
+if [ -z "$ext_ref_match" ]; then
+  if printf '%s' "$brief" | grep -qi 'see file'; then
+    ext_ref_match=$(printf '%s' "$brief" | grep -oi 'see file' | head -1)
+  fi
+fi
+if [ -z "$ext_ref_match" ]; then
+  if printf '%s' "$brief" | grep -qE '/Users/[^/]+/.*/worktrees/|/\.claude/worktrees/'; then
+    ext_ref_match=$(printf '%s' "$brief" | grep -oE '/Users/[^ ]*/worktrees/[^ ]*|[^ ]*/\.claude/worktrees/[^ ]*' | head -1)
+  fi
+fi
+if [ -n "$ext_ref_match" ]; then
+  echo "dispatch: brief references external content instead of inlining requirements:" >&2
+  echo "    $ext_ref_match" >&2
+  if [ "$force" != "1" ]; then
+    echo "  Inline the spec in --brief, or rerun with --force to proceed." >&2
+    exit 1
+  fi
 fi
 
 # THE INTERROGATION FIELD. A note carrying it is an agent that was actually
@@ -688,8 +729,7 @@ fi
 #
 # The prompt is written to a temp file so Python can JSON-encode it with
 # proper escaping. The file is cleaned up on exit.
-prompt_tmp="$ctxdir/.prompt-$id.tmp"
-trap 'rm -f "$prompt_tmp"' EXIT
+prompt_tmp="$ctxdir/.prompt-$id.md"
 {
   echo "BRIEF: $brief"
   echo
@@ -746,7 +786,7 @@ trap 'rm -f "$prompt_tmp"' EXIT
   fi
   echo "THIRD, write the file .dispatch-issue at the root of your worktree,"
   echo "containing ONLY this line: $id"
-  echo "This identifies your worktree to the auto-verifier polling for it."
+  echo "This identifies your worktree to the dispatch workflow."
   echo "Before you finish, write HANDOFF.md at the root of your worktree."
   echo "Exactly these four keys, ONE LINE each, no prose:"
   echo "  changed: what you changed"
@@ -755,41 +795,86 @@ trap 'rm -f "$prompt_tmp"' EXIT
   echo "  next:    what the next agent needs to know — or: none"
 } > "$prompt_tmp"
 
-# Emit the structured agent call — the orchestrator passes these fields
-# directly to the Agent tool. subagent_type and isolation are set here;
-# the orchestrator must not override them.
+# ---------------------------------------------------------------------------
+# VERIFIER PROMPT TEMPLATE
+# ---------------------------------------------------------------------------
+# Written at dispatch time with WORKER_WORKTREE as a placeholder. The
+# orchestrator substitutes the actual worktree path from the worker's Agent
+# tool result when launching the verifier.
+verifier_tmpl="$ctxdir/.verifier-$id.md"
+cat > "$verifier_tmpl" << VEOF
+VERIFIER for issue $id.
+
+A worker agent named "$id" completed implementation in worktree: WORKER_WORKTREE
+Dispatch context (full issue detail): $ctx
+
+Read BOTH files before doing anything else.
+
+## STEP 1 — INTERROGATE THE WORKER
+
+Run: bin/handoff $id --interrogate
+This prints the questions. The worker agent is named "$id" — send ALL questions
+via SendMessage({to: "$id", message: "<the questions>"}).
+Wait for the worker to respond. Record the answers:
+  bin/handoff $id --record-interrogation --answer "<answers>"
+
+If the worker cannot be reached, answer from artifacts:
+  1. Read WORKER_WORKTREE/HANDOFF.md (changed/found/assumed/next)
+  2. Read the changed files in the worktree
+At least one answer must be substantive.
+
+## STEP 2 — LIFT
+
+Run: bin/handoff $id --from WORKER_WORKTREE --lift
+If any files are rejected (main drifted), merge manually: read the worker's
+version and main's current version, apply the semantic diff onto main.
+
+## STEP 3 — TEST
+
+Run: tests/run
+All tests must pass. Fix failures caused by the lift.
+
+## STEP 4 — VERIFY (do NOT commit)
+
+Run: bin/handoff $id --from WORKER_WORKTREE --verified "auto-verified: tests passed"
+If HANDOFF.md had found: none AND next: none, add --clean.
+If it had real found: or next: values, pass --found "..." --next "..."
+
+DO NOT stage, commit, or push. Report what you verified and stop.
+The orchestrator is the last pass — they review your work and commit.
+VEOF
+echo "dispatch: verifier template written — $verifier_tmpl"
+
+# ---------------------------------------------------------------------------
+# AGENT TOOL INSTRUCTIONS
+# ---------------------------------------------------------------------------
+# The orchestrator calls the Agent tool directly — no JSON block to paste, no
+# polling script to run alongside. The Agent tool notifies the orchestrator
+# when each agent completes, replacing bin/auto-verify's polling loop.
 echo
-echo "--- AGENT CALL ---"
-python3 -c '
-import json, sys
-prompt = open(sys.argv[1]).read()
-call = {
-    "subagent_type": "general-purpose",
-    "isolation": "worktree",
-    "name": sys.argv[2],
-    "description": "Implement " + sys.argv[2],
-    "prompt": prompt
-}
-print(json.dumps(call, indent=2))
-' "$prompt_tmp" "$id"
-echo "--- END AGENT CALL ---"
+echo "STEP 1 — Launch the WORKER via the Agent tool:"
+echo "  name:           $id"
+echo "  description:    Implement $id"
+echo "  subagent_type:  general-purpose"
+echo "  isolation:      worktree"
+echo "  prompt:         read $prompt_tmp and pass its contents"
 echo
-echo "--- AUTO-VERIFY ---"
-echo "bin/auto-verify $id"
-echo "--- END AUTO-VERIFY ---"
+echo "STEP 2 — When the worker's Agent tool notification arrives, launch the VERIFIER:"
+echo "  name:           verify-$id"
+echo "  description:    Verify and land $id"
+echo "  subagent_type:  general-purpose"
+echo "  prompt:         read $verifier_tmpl, replace every WORKER_WORKTREE with"
+echo "                  the worktree path from the worker result, pass as prompt"
 echo
-echo "Pass the AGENT block to the Agent tool AND run the AUTO-VERIFY command"
-echo "via the Bash tool (run_in_background: true) — both in ONE message."
-echo "The worker implements; bin/auto-verify polls for HANDOFF.md at zero token"
-echo "cost, then emits a verifier Agent call. Paste that call when notified."
-echo "The verifier runs interrogate → lift → test → verify. YOU review and commit."
+echo "The Agent tool notifies you when each step completes — no polling needed."
+echo "bin/auto-verify is not required (Agent tool notifications replace it)."
 echo "  issue: $id | advisory --files: $files | ENFORCED denylist: $deny_field"
 echo
-echo "To skip auto-verification and land manually:"
+echo "To skip the Agent tool verifier and land manually:"
 echo "  bin/handoff $id --interrogate                     # the questions; send them to the LIVE agent"
 echo "  bin/handoff $id --record-interrogation --answer \"...\"   # what it said"
 echo "  bin/handoff $id --from <agent-worktree> --lift    # copies the files IN, refusing any that drifted"
 echo "  ...then verify in THIS tree, then:"
 echo "  bin/handoff $id --from <agent-worktree> --verified \"what YOU re-ran\""
-echo "  (or spell the fields out: --changed \"...\" [--found \"...\"] [--next \"...\"] [--clean])"
+echo "  (or: --changed \"...\" [--found \"...\"] [--next \"...\"] [--clean])"
 echo "  The commit-msg hook refuses a commit naming $id until that exists."

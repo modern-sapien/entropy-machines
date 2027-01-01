@@ -20,6 +20,8 @@ commit_all "harness init"
 assert_rc 0 "commit init changes"
 
 # --- set up: dispatch an issue so the handoff gates are satisfied -----------
+run "$HARNESS/bin/tracker" set i-cleanup-test title="cleanup test" description="cleanup test"
+assert_rc 0 "file i-cleanup-test"
 run "$HARNESS/bin/dispatch" i-cleanup-test --files "src/main.c" --brief "test cleanup" --force
 assert_rc 0 "dispatch records"
 
@@ -79,6 +81,8 @@ fi
 commit_all "i-cleanup-test: land the first agent's work"
 assert_rc 0 "commit lifted changes"
 
+run "$HARNESS/bin/tracker" set i-noclean-test title="noclean test" description="noclean test"
+assert_rc 0 "file i-noclean-test"
 run "$HARNESS/bin/dispatch" i-noclean-test --files "src/main.c" --brief "test no-cleanup" --force --anyway
 assert_rc 0 "second dispatch"
 
@@ -121,6 +125,8 @@ non_agent="$TEST_TMP/manual-worktree"
 run git -C "$REPO" worktree add -q "$non_agent" -b manual-branch
 assert_rc 0 "non-agent worktree created"
 
+run "$HARNESS/bin/tracker" set i-manual-test title="manual test" description="manual test"
+assert_rc 0 "file i-manual-test"
 run "$HARNESS/bin/dispatch" i-manual-test --files "src/main.c" --brief "test manual" --force --anyway
 assert_rc 0 "third dispatch"
 

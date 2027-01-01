@@ -185,10 +185,7 @@ SKIP_MARKER='[skip handoff]'
 if [ -n "${HANDOFF_MEMORY:-}" ]; then
   MEMORY="$HANDOFF_MEMORY"
 elif [ -n "$ROOT" ]; then
-  MEMORY="$ROOT/$(
-    cd "$ROOT" 2>/dev/null &&
-    python3 "$ENTROPY_MACHINES_HOME/lib/config.py" get tracker.file.path 2>/dev/null | tr -d '"' || true
-  )"
+  MEMORY="$ROOT/.entropy-machines/entropy-machines.db"
 else
   MEMORY=""
 fi
@@ -269,46 +266,41 @@ mem, iid = os.environ["MEMORY"], os.environ["ID"]
 cutoff, label = os.environ["CUTOFF"], os.environ["LABEL"]
 
 def records(path):
-    """Every note in the store, whatever shape the store is.
+    """Every note in the store, read from the SQLite database.
 
-    TWO SHAPES, because this gate outlived one of them and DIED on the other.
-    lib/tracker-file writes ONE JSON DOCUMENT -- {"issues": {...}, "notes":
-    [...]} -- pretty-printed over many lines. The reader here used to iterate
-    LINES and json.loads() each one, which is the shape of an older flat JSONL
-    log. Against the current store that mostly raised JSONDecodeError and was
-    skipped, until a line that happens to be a bare JSON string on its own
-    (`          "src/main.c"`, one element of a pretty-printed scope array)
-    parsed CLEANLY to a str, and `.get` on a str is an AttributeError. The gate
-    then exited non-zero with a traceback: every commit naming any i- id was
-    blocked by what read as a broken tool rather than a rule. Confirmed on the
-    pristine file, so it predates the one-root collapse.
-
-    Both shapes are read, and anything unparseable yields nothing rather than
+    The store is now .entropy-machines/entropy-machines.db; notes live in the
+    issue_events table. A missing or unreadable DB yields nothing rather than
     raising -- a guard that cannot read its own store must decline to judge.
     """
+    import sqlite3
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
-    except OSError:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM issue_events ORDER BY id").fetchall()
+        out = []
+        for row in rows:
+            content = row["content"]
+            fields = {}
+            if content:
+                try:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        fields = parsed
+                    else:
+                        fields = {"text": content}
+                except (json.JSONDecodeError, TypeError):
+                    fields = {"text": content}
+            out.append({
+                "ts": row["created_at"] or "",
+                "verb": row["type"] or "NOTE",
+                "issue": row["issue_id"] or "",
+                "actor": row["author"] or "unknown",
+                "fields": fields,
+            })
+        conn.close()
+        return out
+    except Exception:
         return []
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError:
-        doc = None
-    if isinstance(doc, dict) and isinstance(doc.get("notes"), list):
-        return [r for r in doc["notes"] if isinstance(r, dict)]
-    out = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
 
 
 dispatched = handed = None
@@ -450,45 +442,44 @@ def strip(p):
     p = re.sub(r"/\*.*$", "", p)
     return p.rstrip("/")
 
-# TWO STORE SHAPES, TWO RECORD SHAPES, AND THIS READER MUST SURVIVE BOTH.
+# The store is now SQLite (.entropy-machines/entropy-machines.db); notes live
+# in the issue_events table. A missing or unreadable DB yields nothing rather
+# than raising -- a guard that cannot read its own store must DECLINE, never
+# explode.
 #
-# SHAPE OF THE FILE. tracker-file writes ONE pretty-printed JSON document;
-# older stores were JSONL. Reading the pretty-printed form a line at a time
-# makes `json.loads` succeed on a bare value line — `"src/main.c"` parses to a
-# str — and the next `.get()` raised AttributeError. That crash is why this
-# check was not gating: it exited on a traceback instead of a verdict, and a
-# gate that cannot read its own store must DECLINE, never explode.
-#
-# SHAPE OF A RECORD. Notes now carry structured fields
-# ({"verb": "DISPATCH", "issue": ..., "fields": {"scope": [...]}}); they used
-# to carry one rendered em-dash-separated "text" string. Structured is read
-# first and the regex is the fallback, so a store holding both still works.
+# Records carry structured fields ({"verb": "DISPATCH", "issue": ...,
+# "fields": {"scope": [...]}}); the older em-dash text format is still
+# handled as a fallback by _read() below.
 def _load_notes(path):
+    import sqlite3
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
-    except OSError:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM issue_events ORDER BY id").fetchall()
+        out = []
+        for row in rows:
+            content = row["content"]
+            fields = {}
+            if content:
+                try:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        fields = parsed
+                    else:
+                        fields = {"text": content}
+                except (json.JSONDecodeError, TypeError):
+                    fields = {"text": content}
+            out.append({
+                "ts": row["created_at"] or "",
+                "verb": row["type"] or "NOTE",
+                "issue": row["issue_id"] or "",
+                "actor": row["author"] or "unknown",
+                "fields": fields,
+            })
+        conn.close()
+        return out
+    except Exception:
         return []
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError:
-        doc = None
-    if isinstance(doc, dict) and isinstance(doc.get("notes"), list):
-        return [r for r in doc["notes"] if isinstance(r, dict)]
-    if isinstance(doc, list):
-        return [r for r in doc if isinstance(r, dict)]
-    out = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
 
 
 def _read(e):
